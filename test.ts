@@ -1,6 +1,4 @@
 import { strict as assert } from "node:assert";
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { once } from "node:events";
 import { test } from "node:test";
 
 import {
@@ -21,28 +19,6 @@ import {
   selectProviderConfigs,
   toPiModel,
 } from "./index.ts";
-
-async function startServer(
-  handler: (request: IncomingMessage, response: ServerResponse) => void,
-): Promise<{ server: Server; baseUrl: string }> {
-  const server = createServer(handler);
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  if (!address || typeof address === "string") throw new Error("Mock server did not expose an address");
-  return { server, baseUrl: `http://127.0.0.1:${address.port}` };
-}
-
-async function stopServer(server: Server): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    server.close((error) => (error ? reject(error) : resolve()));
-  });
-}
-
-function sendJson(response: ServerResponse, status: number, value: unknown): void {
-  response.writeHead(status, { "content-type": "application/json" });
-  response.end(JSON.stringify(value));
-}
 
 test("normalizes provider roots and builds exactly /v1/models", () => {
   assert.equal(normalizeBaseUrl("https://router.eu.requesty.ai"), "https://router.eu.requesty.ai/v1");
@@ -231,6 +207,7 @@ test("reads named provider groups in order without unsuffixed fallback", () => {
   assert.equal(configs[0]?.api, "auto");
   assert.equal(configs[0]?.apiKey, "requesty-key");
   assert.deepEqual(configs[0]?.apiKeyEnvVars, ["OPENAI_COMPATIBLE_REQUESTY_API_KEY"]);
+  assert.deepEqual(configs[0]?.classifierModelIds, []);
   assert.equal(configs[1]?.api, "openai-responses");
   assert.equal(configs[1]?.defaultContextWindow, 32768);
   assert.equal(configs[1]?.apiKey, "local-key");
@@ -246,6 +223,33 @@ test("reads named provider groups in order without unsuffixed fallback", () => {
     OPENAI_COMPATIBLE_LOCAL_BASE_URL: "http://localhost:4000/v1",
     OPENAI_COMPATIBLE_LOCAL_API_KEY: "local-key",
   })[0]?.apiKey, undefined);
+});
+
+test("reads decision classifier settings and validates the API/model pairing", () => {
+  const config = readEnvironmentConfigs({
+    OPENAI_COMPATIBLE_PROVIDERS: "requesty",
+    OPENAI_COMPATIBLE_REQUESTY_BASE_URL: "https://router.eu.requesty.ai/v1",
+    OPENAI_COMPATIBLE_REQUESTY_API_KEY: "requesty-key",
+    OPENAI_COMPATIBLE_REQUESTY_CLASSIFIER_API: "requesty",
+    OPENAI_COMPATIBLE_REQUESTY_CLASSIFIER_MODELS: "azure/decision-1@swedencentral",
+  })[0]!;
+
+  assert.equal(config.classifierApi, "requesty-questions");
+  assert.deepEqual(config.classifierModelIds, ["azure/decision-1@swedencentral"]);
+  const provider = createOpenAICompatibleProvider(config);
+  const classifier = provider.getAllModels?.().find((model) => model.type === "classifier");
+  assert.equal(classifier?.id, "azure/decision-1@swedencentral");
+  assert.equal(provider.getModels().length, 0);
+  assert.throws(() => readEnvironmentConfigs({
+    OPENAI_COMPATIBLE_PROVIDERS: "gateway",
+    OPENAI_COMPATIBLE_GATEWAY_BASE_URL: "https://gateway.example/v1",
+    OPENAI_COMPATIBLE_GATEWAY_CLASSIFIER_MODELS: "decision/model",
+  }), /requires CLASSIFIER_API/);
+  assert.throws(() => readEnvironmentConfigs({
+    OPENAI_COMPATIBLE_PROVIDERS: "gateway",
+    OPENAI_COMPATIBLE_GATEWAY_BASE_URL: "https://gateway.example/v1",
+    OPENAI_COMPATIBLE_GATEWAY_CLASSIFIER_API: "unsupported",
+  }), /Invalid CLASSIFIER_API/);
 });
 
 test("derives deterministic identities and validates named configuration", () => {
@@ -340,54 +344,257 @@ test("maps common LiteLLM/self-hosted fields and ignores malformed duplicates", 
   assert.deepEqual(models[0]?.cost, { input: 0.2, output: 0.8, cacheRead: 0, cacheWrite: 0 });
 });
 
-test("fetches the dynamic catalogue from /v1/models with bearer auth", async () => {
-  let seenPath = "";
-  let seenMethod = "";
-  let seenAuthorization: string | undefined;
-  const { server, baseUrl } = await startServer((request, response) => {
-    seenPath = request.url ?? "";
-    seenMethod = request.method ?? "";
-    seenAuthorization = request.headers.authorization;
-    sendJson(response, 200, { data: [{ id: "served/model", context_window: 12345 }] });
+test("fetches the dynamic catalogue with bearer auth and tolerates missing LiteLLM model info", async () => {
+  const requests: Array<{ url: string; method: string; authorization: string | null }> = [];
+  const models = await fetchOpenAICompatibleCatalog({
+    baseUrl: "https://mock-gateway.example",
+    api: "openai-completions",
+    apiKey: "ephemeral-test-key",
+    fetchImpl: async (input, init) => {
+      requests.push({
+        url: String(input),
+        method: init?.method ?? "",
+        authorization: new Headers(init?.headers).get("authorization"),
+      });
+      if (String(input).endsWith("/models")) {
+        return new Response(JSON.stringify({ data: [{ id: "served/model", context_window: 12345 }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    },
   });
+  assert.deepEqual(requests.map(({ url, method }) => [url, method]), [
+    ["https://mock-gateway.example/v1/models", "GET"],
+    ["https://mock-gateway.example/v1/model/info", "GET"],
+  ]);
+  assert.ok(requests.every((request) => request.authorization === "Bearer ephemeral-test-key"));
+  assert.equal(models[0]?.id, "served/model");
+  assert.equal(models[0]?.contextWindow, 12345);
+});
 
-  try {
-    const models = await fetchOpenAICompatibleCatalog({
-      baseUrl,
-      api: "openai-completions",
-      apiKey: "ephemeral-test-key",
-      fetchImpl: globalThis.fetch,
-    });
-    assert.equal(seenPath, "/v1/models");
-    assert.equal(seenMethod, "GET");
-    assert.equal(seenAuthorization, "Bearer ephemeral-test-key");
-    assert.equal(models[0]?.id, "served/model");
-    assert.equal(models[0]?.contextWindow, 12345);
-  } finally {
-    await stopServer(server);
+test("enriches LiteLLM reasoning metadata and selects Responses in auto mode", async () => {
+  const models = await fetchOpenAICompatibleCatalog({
+    baseUrl: "https://mock-gateway.example",
+    api: "auto",
+    fetchImpl: async (input) => {
+      if (String(input).endsWith("/models")) {
+        return new Response(JSON.stringify({
+          data: [{
+            id: "gpt-luna-latest",
+            mode: "chat",
+            max_input_tokens: 922000,
+            max_output_tokens: 128000,
+            supports_reasoning: true,
+            supported_parameters: ["tools", "reasoning_effort"],
+          }],
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response(JSON.stringify({
+        data: [{
+          model_name: "gpt-luna-latest",
+          litellm_params: { api_key: "must-not-be-retained" },
+          model_info: {
+            supports_reasoning: true,
+            supports_function_calling: true,
+            supported_endpoints: ["/v1/chat/completions", "/v1/responses"],
+            supported_openai_params: ["tools", "tool_choice", "reasoning_effort"],
+            thinking_format: "openai",
+            reasoning_effort_levels: ["none", "low", "high", "xhigh"],
+            supports_minimal_reasoning_effort: false,
+            input_cost_per_token: 0.0000001,
+            output_cost_per_token: 0.0000005,
+            cache_read_input_token_cost: 0.00000001,
+            cache_creation_input_token_cost: 0.000000125,
+            input_cost_per_token_above_128k_tokens: null,
+            cache_creation_input_token_cost_above_200k_tokens: null,
+            other_metric_above_512k_tokens: 0.25,
+            input_cost_per_token_above_272k_tokens: 0.0000002,
+            output_cost_per_token_above_272k_tokens: 0.00000075,
+            cache_read_input_token_cost_above_272k_tokens: 0.00000002,
+            cache_creation_input_token_cost_above_272k_tokens: 0.00000025,
+          },
+        }],
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    },
+  });
+  const model = models[0]!;
+  assert.equal(model.id, "gpt-luna-latest");
+  assert.equal(model.reasoning, true);
+  assert.equal(model.compat?.supportsReasoningEffort, true);
+  assert.equal(model.compat?.thinkingFormat, "openai");
+  assert.deepEqual(model.thinkingLevelMap, {
+    off: "none",
+    minimal: null,
+    low: "low",
+    medium: null,
+    high: "high",
+    xhigh: "xhigh",
+    max: null,
+  });
+  assert.deepEqual(toPiModel(model, "openai-compatible-test").thinkingLevelMap, model.thinkingLevelMap);
+  assert.equal(model.api, "openai-responses");
+  assert.ok(Math.abs(model.cost.input - 0.1) < 1e-12);
+  assert.equal(model.cost.output, 0.5);
+  assert.equal(model.cost.cacheRead, 0.01);
+  assert.equal(model.cost.cacheWrite, 0.125);
+  assert.equal(model.cost.tiers?.length, 1);
+  assert.equal(model.cost.tiers?.[0]?.inputTokensAbove, 272000);
+  assert.ok(Math.abs((model.cost.tiers?.[0]?.input ?? 0) - 0.2) < 1e-12);
+  assert.equal(model.cost.tiers?.[0]?.output, 0.75);
+  assert.equal(model.cost.tiers?.[0]?.cacheRead, 0.02);
+  assert.equal(model.cost.tiers?.[0]?.cacheWrite, 0.25);
+  assert.equal("litellm_params" in model, false);
+});
+
+test("sends classifiers to gateway Decisions, System One, and Requesty with scoped bearer auth", async () => {
+  const modelId = "azure/decision-1@swedencentral";
+  const context = {
+    state: { ticket: "Double charged for the same order." },
+    questions: {
+      refund: {
+        type: "bool" as const,
+        instructions: "Is a refund requested?",
+        criteria: { true: "They ask to return money.", false: "They do not ask to return money." },
+      },
+      urgency: {
+        type: "choice" as const,
+        instructions: "How urgent is it?",
+        criteria: { low: "Can wait.", high: "Needs attention today." },
+      },
+      frustration: {
+        type: "score" as const,
+        instructions: "How frustrated is the customer?",
+        criteria: ["calm", "annoyed", "angry"],
+      },
+    },
+  };
+  const answers = {
+    refund: { type: "noul", noul: 0.96 },
+    urgency: { type: "choice", choice: "high", confidence: 0.88, probabilities: { low: 0.12, high: 0.88 } },
+    frustration: { type: "score", score: 1.7, confidence: 0.76 },
+  };
+  const formats = [
+    {
+      api: "decisions",
+      expectedPath: "/v1/decisions",
+      response: { answers, usage: { input_tokens: 19, output_tokens: 4 } },
+    },
+    {
+      api: "systemone",
+      expectedPath: "/v1/systemone",
+      response: { answers, usage: { input_tokens: 19, output_tokens: 4 } },
+    },
+    {
+      api: "openai-decisions",
+      expectedPath: "/v1/decisions",
+      response: {
+        answers: [
+          { type: "predicate", name: "refund", probability: 0.96 },
+          { type: "choice", name: "urgency", choice: "high", confidence: 0.88, probabilities: { low: 0.12, high: 0.88 } },
+          { type: "score", name: "frustration", score: 1.7, confidence: 0.76 },
+        ],
+        usage: { input_tokens: 19, output_tokens: 4 },
+      },
+    },
+    {
+      api: "requesty",
+      expectedPath: "/v1/chat/completions",
+      response: {
+        choices: [{ message: { content: JSON.stringify(answers) } }],
+        usage: { prompt_tokens: 19, completion_tokens: 4 },
+      },
+    },
+  ] as const;
+
+  for (const item of formats) {
+    let seenPath = "";
+    let seenAuthorization: string | null = null;
+    let seenBody: Record<string, unknown> | undefined;
+    const baseUrl = "https://mock-gateway.example";
+    const config = readEnvironmentConfigs({
+        OPENAI_COMPATIBLE_PROVIDERS: "requesty",
+        OPENAI_COMPATIBLE_REQUESTY_BASE_URL: `${baseUrl}/v1`,
+        OPENAI_COMPATIBLE_REQUESTY_API_KEY: "requesty-test-key",
+        OPENAI_COMPATIBLE_REQUESTY_CLASSIFIER_API: item.api,
+        OPENAI_COMPATIBLE_REQUESTY_CLASSIFIER_MODELS: modelId,
+      })[0]!;
+      const discovered = parseModelCatalog({ data: [{ id: modelId, context_window: 33000 }] }, config)[0]!;
+      const provider = createOpenAICompatibleProvider(config, [discovered]);
+      const classifier = provider.getAllModels?.().find((model) => model.type === "classifier");
+      assert.ok(classifier);
+      assert.equal(classifier.id, modelId);
+      assert.equal(classifier.api, item.api === "decisions" ? "requesty-decisions" : item.api === "systemone" ? "typesafe-system-one" : item.api === "openai-decisions" ? "openai-decisions" : "requesty-questions");
+      assert.equal(classifier.contextWindow, 33000);
+      assert.equal(provider.getModels().some((model) => model.id === modelId), false);
+      assert.ok(provider.classify);
+
+      const result = await provider.classify(classifier, context, {
+        apiKey: "requesty-test-key",
+        fetch: async (input, init) => {
+          seenPath = new URL(String(input)).pathname;
+          seenAuthorization = new Headers(init?.headers).get("authorization");
+          seenBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          return new Response(JSON.stringify(item.response), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      });
+      assert.equal(result.stopReason, "stop", `${item.api}: ${result.errorMessage}; fixture=${JSON.stringify(item.response)}`);
+      assert.equal(result.answers.refund?.type, "bool");
+      assert.equal(result.answers.refund?.type === "bool" ? result.answers.refund.probability : undefined, 0.96);
+      assert.equal(result.answers.urgency?.type === "choice" ? result.answers.urgency.choice : undefined, "high");
+      assert.equal(result.usage?.input, 19);
+      assert.equal(seenPath, item.expectedPath);
+      assert.equal(seenAuthorization, "Bearer requesty-test-key");
+      assert.equal(seenBody?.model, modelId);
+      if (item.api === "decisions") {
+        assert.equal(seenBody?.input, JSON.stringify(context.state));
+        const questions = seenBody?.questions as Record<string, Record<string, unknown>>;
+        assert.equal(questions.refund?.type, "noul");
+        assert.equal(questions.urgency?.type, "choice");
+      } else if (item.api === "systemone") {
+        assert.deepEqual(seenBody?.state, context.state);
+        const questions = seenBody?.questions as Record<string, Record<string, unknown>>;
+        assert.equal(questions.refund?.type, "noul");
+      } else if (item.api === "openai-decisions") {
+        assert.equal(seenBody?.input, JSON.stringify(context.state));
+        const questions = seenBody?.questions as Array<Record<string, unknown>>;
+        assert.equal(questions[0]?.type, "predicate");
+        assert.equal(questions[1]?.type, "choice");
+        assert.equal(questions[2]?.type, "score");
+      } else {
+        assert.deepEqual(seenBody?.response_format, {
+          type: "questions",
+          questions: {
+            refund: { ...context.questions.refund, type: "noul" },
+            urgency: context.questions.urgency,
+            frustration: context.questions.frustration,
+          },
+        });
+        assert.equal(seenBody?.stream, false);
+      }
   }
 });
 
 test("does not leak an API key in a model discovery error", async () => {
-  const { server, baseUrl } = await startServer((_request, response) => {
-    sendJson(response, 401, { error: "invalid ephemeral-test-key credentials" });
-  });
-
-  try {
-    await assert.rejects(
-      fetchOpenAICompatibleCatalog({
-        baseUrl,
-        api: "openai-completions",
-        apiKey: "ephemeral-test-key",
+  await assert.rejects(
+    fetchOpenAICompatibleCatalog({
+      baseUrl: "https://mock-gateway.example",
+      api: "openai-completions",
+      apiKey: "ephemeral-test-key",
+      fetchImpl: async () => new Response(JSON.stringify({ error: "invalid ephemeral-test-key credentials" }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
       }),
-      (error: unknown) => {
-        assert(error instanceof Error);
-        assert.match(error.message, /HTTP 401/);
-        assert.doesNotMatch(error.message, /ephemeral-test-key/);
-        return true;
-      },
-    );
-  } finally {
-    await stopServer(server);
-  }
+    }),
+    (error: unknown) => {
+      assert(error instanceof Error);
+      assert.match(error.message, /HTTP 401/);
+      assert.doesNotMatch(error.message, /ephemeral-test-key/);
+      return true;
+    },
+  );
 });

@@ -8,6 +8,11 @@
 
 export type OpenAICompatibleApi = "openai-completions" | "openai-responses";
 export type ApiMode = OpenAICompatibleApi | "auto";
+export type DecisionClassifierApi =
+  | "openai-decisions"
+  | "requesty-decisions"
+  | "typesafe-system-one"
+  | "requesty-questions";
 export type ModelInput = "text" | "image";
 
 export const DEFAULT_API: ApiMode = "openai-completions";
@@ -68,12 +73,16 @@ export interface DiscoveredModelCompat {
 }
 
 /** A Pi model definition before the provider field is attached. */
+export type DiscoveredThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type DiscoveredThinkingLevelMap = Partial<Record<DiscoveredThinkingLevel, string | null>>;
+
 export interface DiscoveredModel {
   id: string;
   name: string;
   api: OpenAICompatibleApi;
   baseUrl: string;
   reasoning: boolean;
+  thinkingLevelMap?: DiscoveredThinkingLevelMap;
   input: ModelInput[];
   cost: ModelCost;
   contextWindow: number;
@@ -272,6 +281,10 @@ export function modelsEndpoint(baseUrl: string): string {
   return `${normalizeBaseUrl(baseUrl)}/models`;
 }
 
+function modelInfoEndpoint(baseUrl: string): string {
+  return `${normalizeBaseUrl(baseUrl)}/model/info`;
+}
+
 function scopedName(key: string, field: string): string {
   return `OPENAI_COMPATIBLE_${key.toUpperCase()}_${field}`;
 }
@@ -306,6 +319,9 @@ export interface ProviderEnvironmentConfig extends EnvironmentConfig {
   displayName: string;
   /** Environment variables Pi should consult for runtime credentials. */
   apiKeyEnvVars: readonly string[];
+  /** Optional structured decision API used for the configured classifier model IDs. */
+  classifierApi?: DecisionClassifierApi;
+  classifierModelIds?: readonly string[];
   /** Explicit NAME value, retained so collisions can be validated precisely. */
   explicitName?: string;
 }
@@ -358,6 +374,33 @@ function firstEnvironmentValue(
   return names.map((name) => env[name]).find(
     (value): value is string => typeof value === "string" && value.trim().length > 0,
   );
+}
+
+function parseDecisionClassifierApi(value: unknown): DecisionClassifierApi | undefined {
+  if (value === undefined || value === null || String(value).trim() === "") return undefined;
+  switch (String(value).trim().toLowerCase()) {
+    case "decisions":
+    case "requesty-decisions":
+      return "requesty-decisions";
+    case "openai-decisions":
+      return "openai-decisions";
+    case "systemone":
+    case "system-one":
+    case "typesafe-system-one":
+      return "typesafe-system-one";
+    case "requesty":
+    case "requesty-questions":
+      return "requesty-questions";
+    default:
+      throw new Error(`Invalid CLASSIFIER_API ${JSON.stringify(value)}. Use decisions, systemone, requesty, or openai-decisions.`);
+  }
+}
+
+function parseClassifierModelIds(value: unknown): string[] {
+  if (value === undefined || value === null || String(value).trim() === "") return [];
+  const ids = String(value).split(",").map((id) => id.trim()).filter(Boolean);
+  if (new Set(ids).size !== ids.length) throw new Error("CLASSIFIER_MODELS must not contain duplicate model IDs.");
+  return ids;
 }
 
 function configForInstance(
@@ -466,10 +509,17 @@ export function readEnvironmentConfigs(
       const config = configForInstance(env, key);
       const rawName = env[scopedName(key, "NAME")];
       const explicit = rawName === undefined ? undefined : validateDisplayName(rawName, key);
+      const classifierApi = parseDecisionClassifierApi(env[scopedName(key, "CLASSIFIER_API")]);
+      const classifierModelIds = parseClassifierModelIds(env[scopedName(key, "CLASSIFIER_MODELS")]);
+      if (classifierModelIds.length > 0 && !classifierApi) {
+        throw new Error("CLASSIFIER_MODELS requires CLASSIFIER_API (decisions, systemone, requesty, or openai-decisions).");
+      }
       return {
         ...config,
         ...providerIdentity(key, config.baseUrl, explicit),
         apiKeyEnvVars: [scopedName(key, "API_KEY")],
+        classifierApi,
+        classifierModelIds,
         ...(explicit ? { explicitName: explicit } : {}),
       } satisfies ProviderEnvironmentConfig;
     } catch (error) {
@@ -516,11 +566,28 @@ function remoteApi(value: unknown): OpenAICompatibleApi | undefined {
 }
 
 function modelApi(record: UnknownRecord, configured: ApiMode): OpenAICompatibleApi {
-  return configured === "auto" ? remoteApi(record.api) ?? fallbackApi(configured) : fallbackApi(configured);
+  if (configured !== "auto") return fallbackApi(configured);
+  const declared = remoteApi(record.api);
+  if (declared) return declared;
+
+  const endpoints = stringsValue(record, ["supported_endpoints", "model_info.supported_endpoints"])
+    .map((endpoint) => endpoint.toLowerCase());
+  const supportsResponses = endpoints.some((endpoint) => endpoint.endsWith("/responses"));
+  const supportsChatCompletions = endpoints.some((endpoint) => endpoint.endsWith("/chat/completions"));
+  const reasoning = booleanValue(record, ["supports_reasoning", "reasoning", "model_info.supports_reasoning"]) === true ||
+    supportedParameters(record).some((parameter) => parameter.includes("reasoning") || parameter.includes("thinking"));
+
+  // LiteLLM can expose both routes for a reasoning model, even though its
+  // Chat Completions adapter rejects reasoning_effort when function tools are
+  // present. Prefer Responses for that combination when the endpoint exists.
+  if (reasoning && supportsResponses) return "openai-responses";
+  if (supportsResponses && !supportsChatCompletions) return "openai-responses";
+  if (supportsChatCompletions) return "openai-completions";
+  return fallbackApi(configured);
 }
 
 function modelId(record: UnknownRecord): string | undefined {
-  return stringValue(record, ["id", "model", "model_id", "modelId", "name"]);
+  return stringValue(record, ["id", "model", "model_id", "modelId", "model_name", "name"]);
 }
 
 function modelName(record: UnknownRecord, id: string): string {
@@ -567,6 +634,7 @@ function supportedParameters(record: UnknownRecord): string[] {
     "capabilities.supported_parameters",
     "metadata.supported_parameters",
     "model_info.supported_parameters",
+    "model_info.supported_openai_params",
   ]).map((value) => value.toLowerCase());
 }
 
@@ -748,6 +816,20 @@ function extractPricingRates(record: UnknownRecord, previous: ModelCost, thresho
   return { input, output, cacheRead, cacheWrite };
 }
 
+const TIERED_PRICE_FIELDS = new Set([
+  "input_per_million", "input_cost_per_million", "input_per_token", "input_cost_per_token",
+  "output_per_million", "output_cost_per_million", "output_per_token", "output_cost_per_token",
+  "cache_read_per_million", "cache_read_input_token_cost_per_million", "cache_read_per_token", "cache_read_input_token_cost",
+  "cache_write_per_million", "cache_creation_input_token_cost_per_million", "cache_write_per_token", "cache_creation_input_token_cost",
+]);
+
+function pricingTierThreshold(key: string): number | undefined {
+  const match = /^(.*)_above_(\d+)(k)?_tokens$/u.exec(key);
+  if (!match || !TIERED_PRICE_FIELDS.has(match[1]!)) return undefined;
+  const threshold = Number(match[2]) * (match[3] ? 1_000 : 1);
+  return Number.isFinite(threshold) && threshold > 0 ? threshold : undefined;
+}
+
 /**
  * Model APIs are inconsistent about pricing units. Pi expects dollars per
  * million tokens, while Requesty/LiteLLM-style metadata generally reports
@@ -812,11 +894,9 @@ function parseCosts(record: UnknownRecord): ModelCost {
   );
   const thresholds = new Set<number>();
   for (const source of sources) {
-    for (const key of Object.keys(source)) {
-      const match = /(?:above_)(\d+)(k)?_tokens$/u.exec(key);
-      if (!match) continue;
-      const threshold = Number(match[1]) * (match[2] ? 1_000 : 1);
-      if (Number.isFinite(threshold) && threshold > 0) thresholds.add(threshold);
+    for (const [key, value] of Object.entries(source)) {
+      const threshold = pricingTierThreshold(key);
+      if (threshold !== undefined && parseRate(value) !== undefined) thresholds.add(threshold);
     }
   }
   if (thresholds.size > 0) {
@@ -829,6 +909,67 @@ function parseCosts(record: UnknownRecord): ModelCost {
     return { ...inferred, tiers };
   }
   return inferred;
+}
+
+const THINKING_LEVELS: readonly DiscoveredThinkingLevel[] = [
+  "off", "minimal", "low", "medium", "high", "xhigh", "max",
+];
+
+function thinkingLevelKey(value: string): DiscoveredThinkingLevel | undefined {
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "none") return "off";
+  return THINKING_LEVELS.find((level) => level === normalized);
+}
+
+function parseThinkingLevelMap(record: UnknownRecord): DiscoveredThinkingLevelMap | undefined {
+  const map: DiscoveredThinkingLevelMap = {};
+  const explicit = asRecord(firstValue(record, [
+    "thinking_level_map",
+    "thinkingLevelMap",
+    "model_info.thinking_level_map",
+    "model_info.thinkingLevelMap",
+  ]));
+  for (const [rawLevel, rawValue] of Object.entries(explicit ?? {})) {
+    const level = thinkingLevelKey(rawLevel);
+    if (!level) continue;
+    if (rawValue === null) map[level] = null;
+    else if (typeof rawValue === "string" && rawValue.trim()) map[level] = rawValue.trim();
+  }
+
+  const explicitLevels = new Set(Object.keys(map));
+  const effortLevels = firstValue(record, [
+    "reasoning_effort_levels",
+    "reasoningEffortLevels",
+    "model_info.reasoning_effort_levels",
+    "model_info.reasoningEffortLevels",
+  ]);
+  if (Array.isArray(effortLevels)) {
+    for (const level of THINKING_LEVELS) {
+      if (!explicitLevels.has(level)) map[level] = null;
+    }
+    for (const value of effortLevels) {
+      if (typeof value !== "string") continue;
+      const level = thinkingLevelKey(value);
+      if (level && !explicitLevels.has(level)) map[level] = level === "off" ? "none" : value;
+    }
+  }
+
+  const supportFields: Array<[string, DiscoveredThinkingLevel, string]> = [
+    ["supports_none_reasoning_effort", "off", "none"],
+    ["supports_minimal_reasoning_effort", "minimal", "minimal"],
+    ["supports_low_reasoning_effort", "low", "low"],
+    ["supports_medium_reasoning_effort", "medium", "medium"],
+    ["supports_high_reasoning_effort", "high", "high"],
+    ["supports_xhigh_reasoning_effort", "xhigh", "xhigh"],
+    ["supports_max_reasoning_effort", "max", "max"],
+  ];
+  for (const [field, level, wireValue] of supportFields) {
+    if (map[level] !== undefined) continue;
+    const supported = booleanValue(record, [field, `model_info.${field}`]);
+    if (supported === true) map[level] = wireValue;
+    else if (supported === false) map[level] = null;
+  }
+  return Object.keys(map).length > 0 ? map : undefined;
 }
 
 function parseCompat(record: UnknownRecord, reasoning: boolean): DiscoveredModelCompat {
@@ -875,7 +1016,12 @@ function parseCompat(record: UnknownRecord, reasoning: boolean): DiscoveredModel
   const strict = booleanValue(record, ["supports_strict_tools", "supportsStrictTools"]);
   if (strict !== undefined) compat.supportsStrictMode = strict;
 
-  const thinkingFormat = stringValue(record, ["thinking_format", "thinkingFormat"]);
+  const thinkingFormat = stringValue(record, [
+    "thinking_format",
+    "thinkingFormat",
+    "model_info.thinking_format",
+    "model_info.thinkingFormat",
+  ]);
   if (thinkingFormat && COMPAT_THINKING_FORMATS.has(thinkingFormat as NonNullable<DiscoveredModelCompat["thinkingFormat"]>)) {
     compat.thinkingFormat = thinkingFormat as DiscoveredModelCompat["thinkingFormat"];
   }
@@ -892,6 +1038,30 @@ function payloadModels(payload: unknown): unknown[] {
     throw new Error('The /v1/models response does not contain a "data" array.');
   }
   return data;
+}
+
+function mergeModelInfo(payload: unknown, infoPayload: unknown): unknown {
+  const infoById = new Map<string, UnknownRecord>();
+  for (const item of payloadModels(infoPayload)) {
+    const info = asRecord(item);
+    const id = info && modelId(info);
+    if (info && id && !infoById.has(id)) infoById.set(id, info);
+  }
+  return {
+    data: payloadModels(payload).map((item) => {
+      const record = asRecord(item);
+      if (!record) return item;
+      const info = infoById.get(modelId(record) ?? "");
+      if (!info) return item;
+      return {
+        ...record,
+        model_info: {
+          ...(asRecord(info.model_info) ?? {}),
+          ...(asRecord(record.model_info) ?? {}),
+        },
+      };
+    }),
+  };
 }
 
 /** Convert an OpenAI-compatible model-list response to Pi model definitions. */
@@ -911,6 +1081,7 @@ export function parseModelCatalog(payload: unknown, options: CatalogOptions): Di
     seen.add(id);
 
     const reasoning = inferReasoning(record, options);
+    const thinkingLevelMap = parseThinkingLevelMap(record);
     const contextWindow = positiveNumber(
       numberValue(record, [
         "context_window",
@@ -950,6 +1121,7 @@ export function parseModelCatalog(payload: unknown, options: CatalogOptions): Di
       api: modelApi(record, options.api),
       baseUrl,
       reasoning,
+      ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
       input: normalizeInput(record, defaults),
       cost: parseCosts(record),
       contextWindow,
@@ -1011,6 +1183,24 @@ export async function fetchOpenAICompatibleCatalog(options: FetchCatalogOptions)
       throw new Error("Model discovery returned invalid JSON.");
     }
     options.signal?.throwIfAborted();
+
+    try {
+      const infoResponse = await fetchImpl(modelInfoEndpoint(baseUrl), {
+        method: "GET",
+        headers,
+        signal: request.signal,
+      });
+      if (infoResponse.ok) {
+        const infoPayload: unknown = await infoResponse.json();
+        options.signal?.throwIfAborted();
+        payload = mergeModelInfo(payload, infoPayload);
+      }
+    } catch {
+      // `/model/info` is a LiteLLM extension, not part of the OpenAI API.
+      // Model discovery must remain usable with gateways that do not expose it.
+      options.signal?.throwIfAborted();
+    }
+
     return parseModelCatalog(payload, { ...options, baseUrl });
   } finally {
     request.dispose();

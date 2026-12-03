@@ -16,6 +16,10 @@ import {
   envApiKeyAuth,
   type Api,
   type AssistantMessageEventStream,
+  type ClassifierApi,
+  type ClassifierContext,
+  type ClassifierModel,
+  type ClassifierOptions,
   type Model,
   type Provider,
   type ProviderStreams,
@@ -24,8 +28,10 @@ import {
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+import { decisionClassifier } from "./decision-api.ts";
 import {
   type CatalogOptions,
+  type DecisionClassifierApi,
   type DiscoveredModel,
   type ProviderEnvironmentConfig,
   fetchOpenAICompatibleCatalog,
@@ -37,6 +43,7 @@ import {
 export type {
   ApiMode,
   CatalogOptions,
+  DecisionClassifierApi,
   DiscoveredModel,
   ProviderEnvironmentConfig,
   ProviderIdentity,
@@ -73,6 +80,7 @@ export function toPiModel(
     provider: providerId,
     baseUrl: discovered.baseUrl,
     reasoning: discovered.reasoning,
+    ...(discovered.thinkingLevelMap ? { thinkingLevelMap: discovered.thinkingLevelMap } : {}),
     input: discovered.input,
     cost: discovered.cost,
     contextWindow: discovered.contextWindow,
@@ -91,6 +99,7 @@ export function restoreStoredModels(
   const restored: Model<"openai-completions" | "openai-responses">[] = [];
   const seen = new Set<string>();
   for (const storedModel of stored.models) {
+    if (storedModel.type === "classifier") continue;
     if (storedModel.provider !== providerId || typeof storedModel.id !== "string") continue;
     if (seen.has(storedModel.id)) continue;
     seen.add(storedModel.id);
@@ -113,6 +122,61 @@ export function restoreStoredModels(
     } as Model<"openai-completions" | "openai-responses">);
   }
   return restored;
+}
+
+function toPiClassifierModel(
+  id: string,
+  config: ProviderEnvironmentConfig,
+  discovered?: DiscoveredModel,
+): ClassifierModel<ClassifierApi> | undefined {
+  if (!config.classifierApi) return undefined;
+  return {
+    type: "classifier",
+    id,
+    name: discovered?.name ?? id,
+    api: config.classifierApi,
+    provider: config.providerId,
+    baseUrl: config.baseUrl,
+    input: discovered?.input ?? ["text"],
+    cost: discovered?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: discovered?.contextWindow ?? config.defaultContextWindow,
+  };
+}
+
+function classifierModelsFromCatalog(
+  config: ProviderEnvironmentConfig,
+  discovered: readonly DiscoveredModel[],
+): ClassifierModel<ClassifierApi>[] {
+  if (!config.classifierApi) return [];
+  return (config.classifierModelIds ?? []).map((id) =>
+    toPiClassifierModel(id, config, discovered.find((model) => model.id === id))!,
+  );
+}
+
+function restoreStoredClassifierModels(
+  stored: RefreshModelsContext["stored"],
+  config: ProviderEnvironmentConfig,
+): ClassifierModel<ClassifierApi>[] {
+  if (!stored || !config.classifierApi || !config.classifierModelIds?.length) return [];
+  const storedById = new Map(
+    stored.models
+      .filter((model) => model.type === "classifier" && model.provider === config.providerId)
+      .map((model) => [model.id, model]),
+  );
+  return config.classifierModelIds.map((id) => {
+    const previous = storedById.get(id);
+    const restored = toPiClassifierModel(id, config);
+    return previous && restored
+      ? {
+          ...restored,
+          ...previous,
+          api: config.classifierApi!,
+          provider: config.providerId,
+          baseUrl: config.baseUrl,
+          name: previous.name || restored.name,
+        }
+      : restored!;
+  });
 }
 
 function providerConfig(config: ProviderEnvironmentConfig): ProviderEnvironmentConfig {
@@ -141,7 +205,12 @@ export function createOpenAICompatibleProvider(
   initialModels: readonly DiscoveredModel[] = [],
 ): Provider<"openai-completions" | "openai-responses"> {
   const config = providerConfig(inputConfig);
-  let models = initialModels.map((model) => toPiModel(model, config.providerId));
+  const classifierIds = new Set(config.classifierModelIds ?? []);
+  let models = initialModels
+    .filter((model) => !classifierIds.has(model.id))
+    .map((model) => toPiModel(model, config.providerId));
+  let classifierModels = classifierModelsFromCatalog(config, initialModels);
+  const classifierImplementation = config.classifierApi ? decisionClassifier(config.classifierApi) : undefined;
   const discoveryOptions = catalogOptions(config);
 
   const provider: Provider<"openai-completions" | "openai-responses"> = {
@@ -155,6 +224,16 @@ export function createOpenAICompatibleProvider(
       ),
     },
     getModels: () => models,
+    getAllModels: () => [...models, ...classifierModels],
+    ...(classifierImplementation
+      ? {
+          classify: (
+            model: ClassifierModel<ClassifierApi>,
+            context: ClassifierContext,
+            options?: ClassifierOptions,
+          ) => classifierImplementation.classify(model, context, options),
+        }
+      : {}),
 
     async refreshModels(context) {
       // Restore the last successful catalogue first.  This keeps Pi usable
@@ -162,9 +241,11 @@ export function createOpenAICompatibleProvider(
       // fresh request is in flight.
       if (context.stored) {
         const restored = restoreStoredModels(context.stored, config, config.providerId);
+        const restoredClassifiers = restoreStoredClassifierModels(context.stored, config);
         const published = await context.publish({
           update: () => {
             models = restored;
+            classifierModels = restoredClassifiers;
           },
         });
         if (!published) return;
@@ -180,14 +261,18 @@ export function createOpenAICompatibleProvider(
         timeoutMs: config.timeoutMs,
       });
       context.signal.throwIfAborted();
-      const nextModels = refreshed.map((model) => toPiModel(model, config.providerId));
+      const nextModels = refreshed
+        .filter((model) => !classifierIds.has(model.id))
+        .map((model) => toPiModel(model, config.providerId));
+      const nextClassifiers = classifierModelsFromCatalog(config, refreshed);
       await context.publish({
         persist: {
-          models: nextModels,
+          models: [...nextModels, ...nextClassifiers],
           checkedAt: Date.now(),
         },
         update: () => {
           models = nextModels;
+          classifierModels = nextClassifiers;
         },
       });
     },

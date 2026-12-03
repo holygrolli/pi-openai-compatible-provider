@@ -8,11 +8,7 @@ adapters and discovers models from:
 GET <base URL>/v1/models
 ```
 
-It supports both the standard Chat Completions API and the OpenAI Responses API.
-The model catalogue is fetched by the asynchronous extension factory before
-startup, and is fetched again by Pi's model refresh flow. The last successful
-catalogue is persisted by Pi's model store, so cached models remain available
-when a server is temporarily offline.
+It supports both the standard Chat Completions API and the OpenAI Responses API. It can also register structured classifier models for gateway Decisions (`/v1/decisions`), System One (`/v1/systemone`), or Requesty's documented `response_format: { type: "questions" }` interface. Classifiers are non-streaming and separate from chat models. The model catalogue is fetched by the asynchronous extension factory before startup, and is fetched again by Pi's model refresh flow. The last successful catalogue is persisted by Pi's model store, so cached models remain available when a server is temporarily offline.
 
 ## Install a release
 
@@ -111,7 +107,10 @@ pi install ./ -l
 ```
 
 The root URL and `/v1` form are both accepted. The extension normalizes either
-form and makes the model request at exactly `/v1/models`.
+form and fetches the catalogue from `/v1/models`. It also tries LiteLLM's
+`/v1/model/info` endpoint on each refresh to enrich catalog entries with
+reasoning levels, supported endpoints, and pricing. Providers that do not expose
+this optional endpoint continue to work.
 
 ### Multiple OpenAI-compatible providers
 
@@ -152,6 +151,8 @@ host, port, and non-`/v1` path are used for the default display label.
 | Default input | `OPENAI_COMPATIBLE_<KEY>_DEFAULT_INPUT` |
 | Capability inference | `OPENAI_COMPATIBLE_<KEY>_INFER_CAPABILITIES` |
 | Debug logging | `OPENAI_COMPATIBLE_<KEY>_DEBUG` |
+| Classifier API (`decisions`, `systemone`, `requesty`, or `openai-decisions`) | `OPENAI_COMPATIBLE_<KEY>_CLASSIFIER_API` |
+| Classifier model IDs (comma-separated) | `OPENAI_COMPATIBLE_<KEY>_CLASSIFIER_MODELS` |
 
 The **instance key** (`requesty`) is the stable configuration and persistence
 identity. Pi's **provider ID** is derived from it (`openai-compatible-requesty`)
@@ -188,10 +189,74 @@ Requesty documents the EU OpenAI-compatible base URL as
 `https://router.eu.requesty.ai/v1`. Set it explicitly when using the named
 configuration. To use the Responses API explicitly, set
 `OPENAI_COMPATIBLE_REQUESTY_API=openai-responses`; use
-`openai-completions` for Chat Completions.
+`openai-completions` for Chat Completions. `chat`, `chat-completions`,
+`completions`, `responses`, `response`, `both`, and `mixed` are accepted chat
+API aliases; `both`/`mixed` are aliases for `auto`.
 
-`chat`, `chat-completions`, `completions`, `responses`, `response`, `both`, and
-`mixed` are accepted aliases. `both`/`mixed` are aliases for `auto`.
+### Decision/classifier models
+
+Set `CLASSIFIER_API` and `CLASSIFIER_MODELS` on the same named provider to register typed decision models. An explicit model ID is registered even if `/v1/models` does not list it; matching catalog metadata is used when available. Configure the exact Decision model ID as `azure/decision-1@swedencentral` when that ID is enabled for your account:
+
+```bash
+export OPENAI_COMPATIBLE_PROVIDERS='requesty'
+export OPENAI_COMPATIBLE_REQUESTY_BASE_URL='https://router.eu.requesty.ai/v1'
+export OPENAI_COMPATIBLE_REQUESTY_API_KEY='your-requesty-key'
+export OPENAI_COMPATIBLE_REQUESTY_CLASSIFIER_API='decisions'
+export OPENAI_COMPATIBLE_REQUESTY_CLASSIFIER_MODELS='azure/decision-1@swedencentral'
+```
+
+`CLASSIFIER_API=decisions` calls Requesty's `POST /v1/decisions`; set it to
+`systemone` to call `POST /v1/systemone`. Both paths use the same configured
+base URL and scoped bearer credential. The Requesty `/v1/decisions` body uses
+`input` plus a named question map (`noul`, `choice`, or `score`); System One
+uses `state` plus that question map. Both return normalized typed answers.
+These exact paths, the model ID `azure/decision-1@swedencentral`, and the
+scoped API key were verified against the configured Requesty endpoint.
+
+`CLASSIFIER_API=requesty` is also available for Requesty's documented
+`POST /v1/chat/completions` decision interface with
+`response_format: { type: "questions", questions: ... }`. Use this mode only
+for model/key combinations approved for that interface. For another gateway
+whose `/v1/decisions` expects OpenAI's array-of-questions wire format, select
+`CLASSIFIER_API=openai-decisions` instead.
+
+Each provider instance selects one classifier route. To keep both Requesty
+routes available at once in Pi, configure two named instances with the same
+base URL, API key, and classifier model ID, setting one instance to
+`decisions` and the other to `systemone`. Alternatively, change the single
+instance's `CLASSIFIER_API` value to switch endpoints. The extension maps Pi's
+typed `bool`, `choice`, and `score` questions and returns normalized answers.
+
+Classifier models are not chat models. Other extensions can invoke one via Pi's
+model registry:
+
+```ts
+const model = ctx.modelRegistry.getModelOfType(
+  "classifier",
+  "openai-compatible-requesty",
+  "azure/decision-1@swedencentral",
+);
+if (!model) throw new Error("Classifier model is not configured");
+const result = await ctx.modelRegistry.classify(model, {
+  state: { ticket: "I was charged twice and need a refund." },
+  questions: {
+    refund: {
+      type: "bool",
+      instructions: "Is the customer asking for a refund?",
+      criteria: { true: "They request a refund.", false: "They do not request a refund." },
+    },
+    urgency: {
+      type: "choice",
+      instructions: "How urgent is the issue?",
+      criteria: { low: "Can wait.", high: "Needs action today." },
+    },
+  },
+});
+```
+
+`result.answers` contains probabilities and typed selections. The registry
+resolves the provider's scoped credential at request time; API keys are never
+copied into model definitions.
 
 ## LiteLLM and self-hosted servers
 
@@ -237,7 +302,13 @@ also understands common metadata from Requesty and LiteLLM, including:
 
 - `context_window`, `max_output_tokens`, and common aliases;
 - `supports_vision` / input modalities;
-- `supports_reasoning` and `supported_parameters`;
+- `supports_reasoning` and supported parameter lists, including LiteLLM's
+  `model_info.supports_reasoning` and `model_info.supported_openai_params`;
+- LiteLLM `model_info.supported_endpoints`: with API mode `auto`, reasoning
+  models use `/responses` when LiteLLM advertises it, avoiding the known
+  Chat Completions restriction on reasoning effort with function tools;
+- LiteLLM `reasoning_effort_levels` and per-level support flags are mapped to
+  Pi's `thinkingLevelMap`; nested `model_info.thinking_format` is also read;
 - `supports_role_developer`;
 - Requesty's tiered `pricing` entries and LiteLLM `model_info` pricing fields
   such as `input_cost_per_token`, `output_cost_per_token`,
@@ -250,16 +321,18 @@ all HTTP errors are surfaced without including the API key.
 
 ## Tests
 
-The catalog parser and `/v1/models` request are covered without external
-services:
+Catalog discovery, classifier request/response mapping, and credential headers
+are covered without external services:
 
 ```bash
 npm test
 npm run check
 ```
 
-`test.ts` uses a local mock HTTP server and verifies URL normalization,
-Authorization handling, Requesty-style metadata, tiered pricing, API mode
-selection, and failure behavior. `index.ts` uses Pi's `openAICompletionsApi()`
-and `openAIResponsesApi()` implementations for actual inference, so standard
-streaming/tool/usage/abort behavior is not reimplemented here.
+`test.ts` uses mocked fetch implementations to verify URL normalization,
+Authorization handling, Requesty-style metadata, tiered pricing, chat API
+selection, and the `/v1/decisions`, `/v1/systemone`, and Requesty
+`/v1/chat/completions` classifier wire formats. The standard chat stream still
+uses Pi's built-in `openAICompletionsApi()` and `openAIResponsesApi()` adapters;
+classifier calls are non-streaming and return typed answers through Pi's
+classifier API.
