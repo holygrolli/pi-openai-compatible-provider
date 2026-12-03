@@ -4,6 +4,7 @@ const expected = [
   "CHANGELOG.md",
   "LICENSE",
   "README.md",
+  "decision-api.ts",
   "index.ts",
   "model-catalog.ts",
   "package.json",
